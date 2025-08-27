@@ -5,17 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/getkin/kin-openapi/openapi3"
-	"github.com/mark3labs/mcp-go/client"
-	"github.com/mark3labs/mcp-go/client/transport"
+
 	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcphost/internal/builtin"
 	"github.com/mark3labs/mcphost/internal/config"
 )
 
@@ -67,14 +64,26 @@ func (m *MCPToolManager) SetDebugLogger(logger DebugLogger) {
 
 // samplingHandler implements the MCP sampling handler interface
 type samplingHandler struct {
-	model model.ToolCallingChatModel
+	model       model.ToolCallingChatModel
+	debugLogger DebugLogger
 }
 
 // CreateMessage handles sampling requests from MCP servers
 func (h *samplingHandler) CreateMessage(ctx context.Context, request mcp.CreateMessageRequest) (*mcp.CreateMessageResult, error) {
-	if h.model == nil {
-		return nil, fmt.Errorf("no model available for sampling")
+	// Optional minimal debug only
+	if h.debugLogger != nil && h.debugLogger.IsDebugEnabled() {
+		h.debugLogger.LogDebug("[MCP] Sampling CreateMessage invoked")
 	}
+
+	if h.model == nil {
+		return nil, fmt.Errorf("SAMPLING_DEBUG: No model available for sampling - handler created but model is nil")
+	}
+
+	if len(request.Messages) == 0 {
+		return nil, fmt.Errorf("SAMPLING_DEBUG: No messages provided in sampling request")
+	}
+
+	// No extra verbose logs
 
 	// Convert MCP messages to eino messages
 	var messages []*schema.Message
@@ -333,171 +342,6 @@ func (m *MCPToolManager) shouldExcludeTool(toolName string, serverConfig config.
 	return false
 }
 
-func (m *MCPToolManager) createMCPClient(ctx context.Context, serverName string, serverConfig config.MCPServerConfig) (client.MCPClient, error) {
-	transportType := serverConfig.GetTransportType()
-
-	switch transportType {
-	case "stdio":
-		// STDIO client
-		var env []string
-		var command string
-		var args []string
-
-		// Handle command and environment
-		if len(serverConfig.Command) > 0 {
-			command = serverConfig.Command[0]
-			if len(serverConfig.Command) > 1 {
-				args = serverConfig.Command[1:]
-			} else if len(serverConfig.Args) > 0 {
-				// Legacy fallback: Command only has the command, Args has the arguments
-				// This handles cases where legacy config conversion didn't work properly
-				args = serverConfig.Args
-			}
-		}
-
-		// Convert environment variables
-		if serverConfig.Environment != nil {
-			for k, v := range serverConfig.Environment {
-				env = append(env, fmt.Sprintf("%s=%s", k, v))
-			}
-		}
-
-		// Legacy environment support
-		if serverConfig.Env != nil {
-			for k, v := range serverConfig.Env {
-				env = append(env, fmt.Sprintf("%s=%v", k, v))
-			}
-		}
-
-		// Create stdio transport
-		stdioTransport := transport.NewStdio(command, env, args...)
-
-		stdioClient := client.NewClient(stdioTransport)
-
-		// Start the transport
-		if err := stdioTransport.Start(ctx); err != nil {
-			return nil, fmt.Errorf("failed to start stdio transport: %v", err)
-		}
-
-		// Add a brief delay to allow the process to start and potentially fail
-		time.Sleep(100 * time.Millisecond)
-
-		// TODO: Add process health check here if the mcp-go library exposes process info
-		// For now, we rely on the timeout in initializeClient to catch dead processes
-
-		return stdioClient, nil
-
-	case "sse":
-		// SSE client
-		var options []transport.ClientOption
-
-		// Add headers if specified
-		if len(serverConfig.Headers) > 0 {
-			headers := make(map[string]string)
-			for _, header := range serverConfig.Headers {
-				parts := strings.SplitN(header, ":", 2)
-				if len(parts) == 2 {
-					key := strings.TrimSpace(parts[0])
-					value := strings.TrimSpace(parts[1])
-					headers[key] = value
-				}
-			}
-			if len(headers) > 0 {
-				options = append(options, transport.WithHeaders(headers))
-			}
-		}
-
-		sseClient, err := client.NewSSEMCPClient(serverConfig.URL, options...)
-		if err != nil {
-			return nil, err
-		}
-
-		// Start the SSE client
-		if err := sseClient.Start(ctx); err != nil {
-			return nil, fmt.Errorf("failed to start SSE client: %v", err)
-		}
-
-		return sseClient, nil
-
-	case "streamable":
-		// Streamable HTTP client
-		var options []transport.StreamableHTTPCOption
-
-		// Add headers if specified
-		if len(serverConfig.Headers) > 0 {
-			headers := make(map[string]string)
-			for _, header := range serverConfig.Headers {
-				parts := strings.SplitN(header, ":", 2)
-				if len(parts) == 2 {
-					key := strings.TrimSpace(parts[0])
-					value := strings.TrimSpace(parts[1])
-					headers[key] = value
-				}
-			}
-			if len(headers) > 0 {
-				options = append(options, transport.WithHTTPHeaders(headers))
-			}
-		}
-
-		streamableClient, err := client.NewStreamableHttpClient(serverConfig.URL, options...)
-		if err != nil {
-			return nil, err
-		}
-
-		// Start the streamable HTTP client
-		if err := streamableClient.Start(ctx); err != nil {
-			return nil, fmt.Errorf("failed to start streamable HTTP client: %v", err)
-		}
-
-		return streamableClient, nil
-
-	case "inprocess":
-		// Builtin server
-		return m.createBuiltinClient(ctx, serverName, serverConfig)
-
-	default:
-		return nil, fmt.Errorf("unsupported transport type '%s' for server %s", transportType, serverName)
-	}
-}
-
-func (m *MCPToolManager) initializeClient(ctx context.Context, client client.MCPClient) error {
-	// Create a timeout context for initialization to prevent deadlocks
-	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	initRequest := mcp.InitializeRequest{}
-	initRequest.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
-	initRequest.Params.ClientInfo = mcp.Implementation{
-		Name:    "mcphost",
-		Version: "1.0.0",
-	}
-	initRequest.Params.Capabilities = mcp.ClientCapabilities{}
-
-	_, err := client.Initialize(initCtx, initRequest)
-	if err != nil {
-		return fmt.Errorf("initialization timeout or failed: %v", err)
-	}
-	return nil
-}
-
-// createBuiltinClient creates an in-process MCP client for builtin servers
-func (m *MCPToolManager) createBuiltinClient(ctx context.Context, serverName string, serverConfig config.MCPServerConfig) (client.MCPClient, error) {
-	registry := builtin.NewRegistry()
-
-	// Create the builtin server, passing the model for servers that need it
-	builtinServer, err := registry.CreateServer(serverConfig.Name, serverConfig.Options, m.model)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create builtin server: %v", err)
-	}
-
-	// Create an in-process client that wraps the builtin server
-	inProcessClient, err := client.NewInProcessClient(builtinServer.GetServer())
-	if err != nil {
-		return nil, fmt.Errorf("failed to create in-process client: %v", err)
-	}
-
-	return inProcessClient, nil
-}
 
 // debugLogConnectionInfo logs detailed connection information for debugging
 func (m *MCPToolManager) debugLogConnectionInfo(serverName string, serverConfig config.MCPServerConfig) {

@@ -268,13 +268,20 @@ func (p *MCPConnectionPool) createStdioClient(ctx context.Context, serverConfig 
 	}
 
 	stdioTransport := transport.NewStdio(command, env, args...)
-	stdioClient := client.NewClient(stdioTransport)
 
-	if err := stdioTransport.Start(ctx); err != nil {
-		return nil, fmt.Errorf("failed to start stdio transport: %v", err)
+	// Create client with sampling handler if model is available
+	var stdioClient *client.Client
+	if p.model != nil {
+		handler := &samplingHandler{model: p.model, debugLogger: p.debugLogger}
+		stdioClient = client.NewClient(stdioTransport, client.WithSamplingHandler(handler))
+	} else {
+		stdioClient = client.NewClient(stdioTransport)
 	}
 
-	time.Sleep(100 * time.Millisecond)
+	// Start the client (wires request handlers and starts transport)
+	if err := stdioClient.Start(ctx); err != nil {
+		return nil, fmt.Errorf("failed to start stdio client: %v", err)
+	}
 	return stdioClient, nil
 }
 
@@ -297,15 +304,23 @@ func (p *MCPConnectionPool) createSSEClient(ctx context.Context, serverConfig co
 		}
 	}
 
-	sseClient, err := client.NewSSEMCPClient(serverConfig.URL, options...)
+	// Create SSE transport and client
+	sseTransport, err := transport.NewSSE(serverConfig.URL, options...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to create SSE transport: %v", err)
+	}
+
+	var sseClient *client.Client
+	if p.model != nil {
+		handler := &samplingHandler{model: p.model, debugLogger: p.debugLogger}
+		sseClient = client.NewClient(sseTransport, client.WithSamplingHandler(handler))
+	} else {
+		sseClient = client.NewClient(sseTransport)
 	}
 
 	if err := sseClient.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start SSE client: %v", err)
 	}
-
 	return sseClient, nil
 }
 
@@ -328,15 +343,23 @@ func (p *MCPConnectionPool) createStreamableClient(ctx context.Context, serverCo
 		}
 	}
 
-	streamableClient, err := client.NewStreamableHttpClient(serverConfig.URL, options...)
+	// Create Streamable HTTP transport and client
+	streamableTransport, err := transport.NewStreamableHTTP(serverConfig.URL, options...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to create streamable HTTP transport: %v", err)
+	}
+
+	var streamableClient *client.Client
+	if p.model != nil {
+		handler := &samplingHandler{model: p.model, debugLogger: p.debugLogger}
+		streamableClient = client.NewClient(streamableTransport, client.WithSamplingHandler(handler))
+	} else {
+		streamableClient = client.NewClient(streamableTransport)
 	}
 
 	if err := streamableClient.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start streamable HTTP client: %v", err)
 	}
-
 	return streamableClient, nil
 }
 
@@ -349,7 +372,15 @@ func (p *MCPConnectionPool) createBuiltinClient(ctx context.Context, serverName 
 		return nil, fmt.Errorf("failed to create builtin server: %v", err)
 	}
 
-	inProcessClient, err := client.NewInProcessClient(builtinServer.GetServer())
+	// Create in-process client with sampling handler if model is available
+	var inProcessClient client.MCPClient
+	if p.model != nil {
+		handler := &samplingHandler{model: p.model, debugLogger: p.debugLogger}
+		inProcessClient, err = client.NewInProcessClientWithSamplingHandler(builtinServer.GetServer(), handler)
+	} else {
+		inProcessClient, err = client.NewInProcessClient(builtinServer.GetServer())
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("failed to create in-process client: %v", err)
 	}
@@ -368,7 +399,12 @@ func (p *MCPConnectionPool) initializeClient(ctx context.Context, client client.
 		Name:    "mcphost",
 		Version: "1.0.0",
 	}
-	initRequest.Params.Capabilities = mcp.ClientCapabilities{}
+	// Advertise sampling capability so servers can route sampling/createMessage
+	initRequest.Params.Capabilities = mcp.ClientCapabilities{
+		Sampling: &struct{}{},
+	}
+
+	// No extra debug logging here to keep output minimal
 
 	_, err := client.Initialize(initCtx, initRequest)
 	if err != nil {
@@ -376,7 +412,7 @@ func (p *MCPConnectionPool) initializeClient(ctx context.Context, client client.
 	}
 
 	if p.debugLogger != nil && p.debugLogger.IsDebugEnabled() {
-		p.debugLogger.LogDebug(fmt.Sprintf("[POOL] Initialized MCP client"))
+		p.debugLogger.LogDebug("[POOL] Initialized MCP client")
 	}
 	return nil
 }
